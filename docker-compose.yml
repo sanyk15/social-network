@@ -91,6 +91,51 @@ services:
       timeout: 3s
       retries: 30
 
+  # Диалоги (ДЗ-5): независимые шарды. У каждого свой том и свой PostgreSQL —
+  # это и есть горизонтальное масштабирование записи. Число физических шардов
+  # можно менять, не трогая ключи: см. cmd/dialogreshard.
+  pg-dialog-1:
+    image: postgres:16-alpine
+    environment:
+      <<: *postgres-env
+    volumes:
+      - pg_dialog_1_data:/var/lib/postgresql/data
+    ports:
+      - "5441:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U social -d social"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  pg-dialog-2:
+    image: postgres:16-alpine
+    environment:
+      <<: *postgres-env
+    volumes:
+      - pg_dialog_2_data:/var/lib/postgresql/data
+    ports:
+      - "5442:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U social -d social"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  pg-dialog-3:
+    image: postgres:16-alpine
+    environment:
+      <<: *postgres-env
+    volumes:
+      - pg_dialog_3_data:/var/lib/postgresql/data
+    ports:
+      - "5443:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U social -d social"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   redis:
     image: redis:7-alpine
     # The feed cache is rebuildable from PostgreSQL, so Redis persistence is
@@ -123,10 +168,22 @@ services:
       FEED_INCLUDE_OWN: "${FEED_INCLUDE_OWN:-true}"
       FEED_FANOUT_MODE: "${FEED_FANOUT_MODE:-sync}"
       FEED_WORKERS: "${FEED_WORKERS:-2}"
+      DIALOG_SHARD_URLS: "${DIALOG_SHARD_URLS:-postgres://social:social@pg-dialog-1:5432/social?sslmode=disable,postgres://social:social@pg-dialog-2:5432/social?sslmode=disable,postgres://social:social@pg-dialog-3:5432/social?sslmode=disable}"
+      DIALOG_CONTROL_URL: "${DIALOG_CONTROL_URL:-postgres://social:social@pg-master:5432/social?sslmode=disable}"
+      DIALOG_VIRTUAL_SHARDS: "${DIALOG_VIRTUAL_SHARDS:-1024}"
+      DIALOG_SHARD_REFRESH: "${DIALOG_SHARD_REFRESH:-3s}"
+      DIALOG_NODE_ID: "${DIALOG_NODE_ID:-1}"
+      DIALOG_MAX_TEXT: "${DIALOG_MAX_TEXT:-4096}"
     ports:
       - "8080:8080"
     depends_on:
       pg-master:
+        condition: service_healthy
+      pg-dialog-1:
+        condition: service_healthy
+      pg-dialog-2:
+        condition: service_healthy
+      pg-dialog-3:
         condition: service_healthy
       redis:
         condition: service_healthy
@@ -198,7 +255,36 @@ services:
       redis:
         condition: service_healthy
 
+  # Перенос виртуальных шардов диалогов между узлами без остановки записи:
+  #   docker compose --profile admin run --rm dialogreshard -status
+  #   docker compose --profile admin run --rm dialogreshard \
+  #     -from pg-dialog-1:5432 -to pg-dialog-3:5432 -shards 0-63
+  # Чтобы добавить новый узел, допишите его DSN в DIALOG_SHARD_URLS и запустите
+  # приложение с ним же (см. README).
+  dialogreshard:
+    build:
+      context: .
+      target: dialogreshard
+    profiles: ["admin"]
+    environment:
+      DIALOG_SHARD_URLS: "${DIALOG_SHARD_URLS:-postgres://social:social@pg-dialog-1:5432/social?sslmode=disable,postgres://social:social@pg-dialog-2:5432/social?sslmode=disable,postgres://social:social@pg-dialog-3:5432/social?sslmode=disable}"
+      DIALOG_CONTROL_URL: "${DIALOG_CONTROL_URL:-postgres://social:social@pg-master:5432/social?sslmode=disable}"
+      DIALOG_VIRTUAL_SHARDS: "${DIALOG_VIRTUAL_SHARDS:-1024}"
+      DB_MAX_CONNS: "4"
+    depends_on:
+      pg-master:
+        condition: service_healthy
+      pg-dialog-1:
+        condition: service_healthy
+      pg-dialog-2:
+        condition: service_healthy
+      pg-dialog-3:
+        condition: service_healthy
+
 volumes:
   pg_master_data:
   pg_slave_1_data:
   pg_slave_2_data:
+  pg_dialog_1_data:
+  pg_dialog_2_data:
+  pg_dialog_3_data:

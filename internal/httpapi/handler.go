@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"social-network/internal/dialog"
 	"social-network/internal/feed"
 	"social-network/internal/store"
 )
@@ -18,13 +19,14 @@ import (
 const maxBodyBytes = 1 << 20
 
 type Handler struct {
-	store *store.Store
-	feed  *feed.Service
-	ttl   time.Duration
+	store   *store.Store
+	feed    *feed.Service
+	dialogs *dialog.Service
+	ttl     time.Duration
 }
 
-func New(s *store.Store, f *feed.Service, ttl time.Duration) *Handler {
-	return &Handler{store: s, feed: f, ttl: ttl}
+func New(s *store.Store, f *feed.Service, d *dialog.Service, ttl time.Duration) *Handler {
+	return &Handler{store: s, feed: f, dialogs: d, ttl: ttl}
 }
 
 type registerRequest struct {

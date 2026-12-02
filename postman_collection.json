@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "social-network-feed",
     "name": "Social Network — Дружба, посты и лента",
-    "description": "ДЗ-4: регистрация двух пользователей, дружба, CRUD постов и лента друзей. userId, secondUserId, token и postId подставляются автоматически. Требуется ENABLE_TEST_API=true для запроса перестройки кэша.",
+    "description": "ДЗ-4: регистрация двух пользователей, дружба, CRUD постов и лента друзей. ДЗ-5: отправка сообщения, чтение диалога и карта шардов. userId, secondUserId, token и postId подставляются автоматически. Требуется ENABLE_TEST_API=true для запросов перестройки кэша и карты шардов.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -505,6 +505,109 @@
           "raw": "{{baseUrl}}/admin/feed/rebuild",
           "host": ["{{baseUrl}}"],
           "path": ["admin", "feed", "rebuild"]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "14. Send dialog message",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "pm.test('ok', () => pm.expect(pm.response.json().ok).to.eql(true));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"text\": \"Привет! Это сообщение из Postman\"\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/dialog/{{secondUserId}}/send",
+          "host": ["{{baseUrl}}"],
+          "path": ["dialog", "{{secondUserId}}", "send"]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "15. Get dialog",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('is an array', () => pm.expect(body).to.be.an('array'));",
+              "pm.test('has the sent message', () => pm.expect(body.some(m => m.text === 'Привет! Это сообщение из Postman')).to.eql(true));",
+              "pm.test('message has from and to', () => pm.expect(body[0]).to.have.all.keys('from', 'to', 'text'));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/dialog/{{secondUserId}}/list",
+          "host": ["{{baseUrl}}"],
+          "path": ["dialog", "{{secondUserId}}", "list"]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "16. Dialog shard map",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('three physical shards', () => pm.expect(body.status.physical_shards.length).to.be.above(0));",
+              "pm.test('virtual shards configured', () => pm.expect(body.status.virtual_shards).to.be.above(0));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/admin/dialog/shards",
+          "host": ["{{baseUrl}}"],
+          "path": ["admin", "dialog", "shards"]
         }
       },
       "response": []

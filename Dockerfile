@@ -7,6 +7,7 @@ RUN CGO_ENABLED=0 go build -o /out/server ./cmd/server
 RUN CGO_ENABLED=0 go build -o /out/seed ./cmd/seed
 RUN CGO_ENABLED=0 go build -o /out/seedfeed ./cmd/seedfeed
 RUN CGO_ENABLED=0 go build -o /out/feedrebuild ./cmd/feedrebuild
+RUN CGO_ENABLED=0 go build -o /out/dialogreshard ./cmd/dialogreshard
 
 FROM alpine:3.20 AS app
 RUN apk add --no-cache ca-certificates
@@ -28,3 +29,8 @@ FROM alpine:3.20 AS feedrebuild
 RUN apk add --no-cache ca-certificates
 COPY --from=build /out/feedrebuild /usr/local/bin/feedrebuild
 ENTRYPOINT ["feedrebuild"]
+
+FROM alpine:3.20 AS dialogreshard
+RUN apk add --no-cache ca-certificates
+COPY --from=build /out/dialogreshard /usr/local/bin/dialogreshard
+ENTRYPOINT ["dialogreshard"]

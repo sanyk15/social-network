@@ -25,6 +25,14 @@ type Config struct {
 	FeedIncludeOwn  bool
 	FeedFanoutMode  string
 	FeedWorkers     int
+
+	// Dialogs (ДЗ-5): sharded storage.
+	DialogShardURLs     []string      // DIALOG_SHARD_URLS, comma-separated
+	DialogControlURL    string        // DIALOG_CONTROL_URL, defaults to DATABASE_URL
+	DialogVirtualShards int           // DIALOG_VIRTUAL_SHARDS, default 1024
+	DialogShardRefresh  time.Duration // DIALOG_SHARD_REFRESH, default 3s
+	DialogNodeID        int64         // DIALOG_NODE_ID, app instance id inside message ids
+	DialogMaxText       int           // DIALOG_MAX_TEXT, default 4096
 }
 
 func Load() Config {
@@ -46,6 +54,13 @@ func Load() Config {
 		FeedIncludeOwn:  getenvBool("FEED_INCLUDE_OWN", true),
 		FeedFanoutMode:  getenv("FEED_FANOUT_MODE", "sync"),
 		FeedWorkers:     getenvInt("FEED_WORKERS", 2),
+
+		DialogShardURLs:     splitURLs(getenv("DIALOG_SHARD_URLS", "")),
+		DialogControlURL:    getenv("DIALOG_CONTROL_URL", getenv("DATABASE_URL", "postgres://social:social@localhost:5432/social?sslmode=disable")),
+		DialogVirtualShards: getenvInt("DIALOG_VIRTUAL_SHARDS", 1024),
+		DialogShardRefresh:  getenvDuration("DIALOG_SHARD_REFRESH", 3*time.Second),
+		DialogNodeID:        int64(getenvInt("DIALOG_NODE_ID", 0)),
+		DialogMaxText:       getenvInt("DIALOG_MAX_TEXT", 4096),
 	}
 }
 

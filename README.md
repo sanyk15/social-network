@@ -5,7 +5,7 @@
 
 ## Стек
 
-- Go 1.25+ (`net/http`, `pgx`); образ собирается на `golang:1.27-alpine`
+- Go 1.26+ (`net/http`, `pgx`); образ собирается на `golang:1.27-alpine`
 - PostgreSQL 16 (+ две реплики, ДЗ-3)
 - Redis 7 — кэш ленты, кэш постов и очередь fan-out (ДЗ-4)
 - bcrypt для паролей
@@ -29,6 +29,8 @@
 | PUT   | /post/delete/{id}         | Bearer token |
 | GET   | /post/get?id=N            | Bearer token |
 | GET   | /post/get/{id}            | Bearer token |
+| POST  | /dialog/{user_id}/send    | Bearer-токен |
+| GET   | /dialog/{user_id}/list    | Bearer-токен |
 | GET   | /post/feed                | Bearer token |
 
 Методы дружбы и постов принимают обе формы из ДЗ и из спецификации курса:
@@ -272,7 +274,122 @@ load/feed-smoke.sh
 остаются ровно 1000 последних постов (создаёт 1005 и проверяет вытеснение).
 Кэш-проверки требуют `redis-cli`; без него они пропускаются.
 
-## Запуск (Docker, одной командой)
+## Диалоги (ДЗ-5)
+
+### API
+
+- `POST /dialog/{user_id}/send` — тело `{"text": "привет"}`, отправитель —
+  владелец токена. Ответ `200 {"ok":true}`.
+- `GET /dialog/{user_id}/list` — диалог между владельцем токена и
+  пользователем из пути, от старых к новым:
+  `[{"from": 1, "to": 2, "text": "..."}]`.
+  Необязательные `limit`/`offset` нужны нагрузочным тестам; без них
+  возвращается весь диалог, как в спецификации.
+
+Оба метода требуют `Authorization: Bearer <token>`.
+
+### Хранение и шардинг
+
+Сообщения лежат не в основной БД, а на отдельных шардах
+`pg-dialog-1..3` (порты 5441–5443). У каждого шарда свой PostgreSQL и свой
+том; схема создаётся приложением при старте.
+
+Ключ шардирования — **хэш пары участников**, а не отдельного пользователя:
+
+```
+dialog_key = xxhash64(min(userA,userB), max(userA,userB))
+virtual_shard = dialog_key % DIALOG_VIRTUAL_SHARDS      (1024)
+physical_node = shard_map[virtual_shard]                (control-БД)
+```
+
+Почему так:
+
+- **Один шард на диалог.** `send` — одна вставка, `list` — один `SELECT`.
+  Нет fan-out на запись и нет scatter-gather на чтение, как было бы при
+  шардировании по отправителю (тогда чтение диалога требовало бы двух шардов
+  и merge).
+- **Эффект леди Гаги.** У активного пользователя много диалогов, а каждый
+  диалог попадает на свой виртуальный шард — сообщения такого пользователя
+  расходятся по всем узлам пропорционально числу собеседников, а не бьют в
+  один шард. Остаётся один неустранимый случай: один отдельный очень горячий
+  диалог живёт на одном шарде, его можно делить по времени внутри диалога.
+- **Стабильность ключа.** Один и тот же диалог всегда попадает в один
+  виртуальный шард, поэтому данные не «переезжают» между перезапусками.
+
+Идентификаторы сообщений генерирует приложение (snowflake: 41 бит времени,
+10 бит номера инстанса, 12 бит счётчика). Это нужно для решардинга: одно и то
+же сообщение пишется в оба узла с одним id, и копирование идемпотентно.
+Следствие — `ORDER BY id` внутри диалога совпадает с порядком отправки.
+
+### Решардинг без остановки записи
+
+Число виртуальных шардов фиксировано (1024), меняется только карта
+`virtual_shard -> узел`. Поэтому перенос не требует пересчёта ключей.
+
+```bash
+# текущее распределение
+docker compose --profile admin run --rm dialogreshard -status
+
+# перенести шарды 0-63 с первого узла на третий
+docker compose --profile admin run --rm dialogreshard \
+  -from pg-dialog-1:5432 -to pg-dialog-3:5432 -shards 0-63
+
+# продолжить переносы, прерванные падением
+docker compose --profile admin run --rm dialogreshard -resume
+```
+
+Алгоритм одного шарда:
+
+1. запись в карте помечается `moving`, приложение начинает писать сообщение
+   и в источник, и в цель (dual-write);
+2. выжидается интервал обновления карты, чтобы это увидели все инстансы;
+3. строки копируются батчами (`ON CONFLICT DO NOTHING` — идемпотентно);
+4. карта атомарно переключается на новый узел;
+5. догоняющее копирование для сообщений, записанных между шагами 3 и 4;
+6. строки удаляются с источника, флаг `moving` снимается.
+
+До шага 4 чтение идёт с источника, где данные полны, поэтому перенос не
+ломает корректность. Сбой на любом шаге восстанавливается `-resume`.
+
+Чтобы **добавить новый узел**, достаточно поднять ещё один PostgreSQL,
+дописать его DSN в `DIALOG_SHARD_URLS` и перезапустить приложение (карта
+подхватит узел, но виртуальные шарды на него не поедут сами — их нужно
+перенести командами выше).
+
+### Схема шарда
+
+```sql
+dialog_messages(
+    id            BIGINT PRIMARY KEY,   -- snowflake, генерируется приложением
+    dialog_key    BIGINT  NOT NULL,     -- хэш пары (для отладки)
+    virtual_shard INTEGER NOT NULL,     -- маршрут, по нему же идёт решардинг
+    user_lo       BIGINT  NOT NULL,     -- канонический порядок пары
+    user_hi       BIGINT  NOT NULL,
+    from_user_id  BIGINT  NOT NULL,
+    to_user_id    BIGINT  NOT NULL,
+    text          TEXT    NOT NULL CHECK (char_length(text) BETWEEN 1 AND 4096),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX dialog_messages_pair_idx   ON dialog_messages (user_lo, user_hi, id);
+CREATE INDEX dialog_messages_vshard_idx ON dialog_messages (virtual_shard, id);
+```
+
+### Проверка
+
+```bash
+docker compose up -d --build
+load/dialog-smoke.sh          # API, изоляция диалогов, распределение по шардам
+load/dialog-reshard-test.sh   # перенос шарда под нагрузкой записи
+load/run_dialog_bench.sh      # 1 шард против 3, запись через k6
+```
+
+`dialog-smoke.sh` проверяет отправку в обе стороны, порядок сообщений,
+изоляцию чужих диалогов, валидацию и то, что сообщения «ледяной Гага»
+расходятся как минимум по двум физическим шардам. `dialog-reshard-test.sh`
+переносит шард с живым диалогом, одновременно отправляя сообщения, и
+сверяет, что ни одно подтверждённое сообщение не потерялось и не
+задублировалось.
+
 
 ```bash
 docker compose up --build
@@ -295,6 +412,9 @@ docker compose down -v  # остановить и удалить данные Б
 | `pg-master`  | 5432          | primary, приём записи    |
 | `pg-slave-1` | 5433          | hot standby, чтение      |
 | `pg-slave-2` | 5434          | hot standby, чтение      |
+| `pg-dialog-1` | 5441         | шард диалогов (ДЗ-5)     |
+| `pg-dialog-2` | 5442         | шард диалогов (ДЗ-5)     |
+| `pg-dialog-3` | 5443         | шард диалогов (ДЗ-5)     |
 | `redis`      | 6379          | кэш ленты и очередь      |
 | `app`        | 8080          | API                      |
 
@@ -408,6 +528,12 @@ go run ./cmd/seedfeed -users 1000 -friends 20 -posts 100000 -truncate
 | FEED_INCLUDE_OWN | true (посты автора попадают в его же ленту) |
 | FEED_FANOUT_MODE | sync (queue — fan-out через Redis Streams) |
 | FEED_WORKERS | 2 |
+| DIALOG_SHARD_URLS | пусто; в compose — DSN трёх шардов |
+| DIALOG_CONTROL_URL | = `DATABASE_URL` (таблица `dialog_shard_map`) |
+| DIALOG_VIRTUAL_SHARDS | 1024 |
+| DIALOG_SHARD_REFRESH | 3s — период обновления карты шардов |
+| DIALOG_NODE_ID | 0 (в compose — 1); биты номера инстанса в id сообщений |
+| DIALOG_MAX_TEXT | 4096 |
 
 ## Postman
 
@@ -422,11 +548,13 @@ cmd/server/                  — точка входа
 cmd/seed/                    — генератор пользователей
 cmd/seedfeed/                — генератор дружбы и постов (ДЗ-4)
 cmd/feedrebuild/             — перестройка лент из СУБД (ДЗ-4)
+cmd/dialogreshard/           — перенос виртуальных шардов диалогов (ДЗ-5)
 internal/config/             — конфиг из env
 internal/store/              — SQL, пулы master/реплик, миграции
 internal/store/migrations/   — SQL-миграции (применяются при старте)
 internal/cache/              — Redis-клиент
 internal/feed/               — кэш ленты, fan-out, очередь и перестройка
+internal/dialog/             — шардированное хранилище диалогов, карта и решардинг
 internal/httpapi/            — обработчики, health/test API, admin-кэш
 deploy/postgres/             — init-скрипт primary и entrypoint реплики
 load/                        — k6-сценарии, бенчмарки, failover, feed-smoke

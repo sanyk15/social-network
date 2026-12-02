@@ -12,6 +12,7 @@ import (
 
 	"social-network/internal/cache"
 	"social-network/internal/config"
+	"social-network/internal/dialog"
 	"social-network/internal/feed"
 	"social-network/internal/httpapi"
 	"social-network/internal/store"
@@ -40,7 +41,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("connect to redis: %v", err)
 	}
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	mode := feed.Mode(cfg.FeedFanoutMode)
 	if mode != feed.ModeQueue {
@@ -64,7 +65,34 @@ func main() {
 	defer stop()
 	feeds.StartWorkers(runCtx, cfg.FeedWorkers)
 
-	h := httpapi.New(st, feeds, cfg.TokenTTL)
+	// Dialogs (ДЗ-5): sharded storage. The shard map lives in the control
+	// database (the primary by default), the messages live on the shards.
+	var dialogs *dialog.Service
+	if len(cfg.DialogShardURLs) > 0 {
+		dstore, err := dialog.NewStore(ctx, cfg.DialogShardURLs, cfg.DBMaxConns)
+		if err != nil {
+			log.Fatalf("dialog shards: %v", err)
+		}
+		defer dstore.Close()
+
+		dir, err := dialog.NewDirectory(ctx, cfg.DialogControlURL, cfg.DialogVirtualShards,
+			dstore.Nodes(), cfg.DialogShardRefresh)
+		if err != nil {
+			log.Fatalf("dialog directory: %v", err)
+		}
+		defer dir.Close()
+
+		dialogs = dialog.NewService(dir, dstore, dialog.Config{
+			Virtual: cfg.DialogVirtualShards,
+			MaxText: cfg.DialogMaxText,
+			NodeID:  cfg.DialogNodeID,
+		})
+		log.Printf("dialogs: %d virtual shards over %d nodes", cfg.DialogVirtualShards, len(dstore.Nodes()))
+	} else {
+		log.Printf("dialogs: DIALOG_SHARD_URLS is empty, /dialog/* returns 503")
+	}
+
+	h := httpapi.New(st, feeds, dialogs, cfg.TokenTTL)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /login", h.Login)
@@ -89,6 +117,10 @@ func main() {
 	mux.HandleFunc("GET /post/get/{id}", h.GetPost)
 	mux.HandleFunc("GET /post/feed", h.Feed)
 
+	// Диалоги (ДЗ-5): шардированное хранилище сообщений.
+	mux.HandleFunc("POST /dialog/{user_id}/send", h.DialogSend)
+	mux.HandleFunc("GET /dialog/{user_id}/list", h.DialogList)
+
 	mux.HandleFunc("GET /healthz", h.Health)
 	mux.HandleFunc("GET /readyz", h.Ready)
 	if cfg.EnableTestAPI {
@@ -100,6 +132,9 @@ func main() {
 		mux.HandleFunc("POST /admin/feed/rebuild", h.RebuildFeed)
 		mux.HandleFunc("GET /admin/feed/status", h.FeedStatus)
 		mux.HandleFunc("GET /admin/feed/stats", h.FeedStats)
+
+		// Карта шардов диалогов и счётчики сообщений.
+		mux.HandleFunc("GET /admin/dialog/shards", h.DialogShards)
 	}
 
 	var handler http.Handler = mux
