@@ -15,6 +15,7 @@ import (
 	"social-network/internal/dialog"
 	"social-network/internal/feed"
 	"social-network/internal/httpapi"
+	"social-network/internal/realtime"
 	"social-network/internal/store"
 )
 
@@ -65,6 +66,14 @@ func main() {
 	defer stop()
 	feeds.StartWorkers(runCtx, cfg.FeedWorkers)
 
+	// Real-time delivery (ДЗ-6): the hub subscribes to sn:ws:* and pushes
+	// /post/feed/posted events to connected friends.
+	hub, err := realtime.NewHub(runCtx, rdb, "sn")
+	if err != nil {
+		log.Fatalf("realtime hub: %v", err)
+	}
+	feeds.SetNotifier(hub)
+
 	// Dialogs (ДЗ-5): sharded storage. The shard map lives in the control
 	// database (the primary by default), the messages live on the shards.
 	var dialogs *dialog.Service
@@ -92,7 +101,7 @@ func main() {
 		log.Printf("dialogs: DIALOG_SHARD_URLS is empty, /dialog/* returns 503")
 	}
 
-	h := httpapi.New(st, feeds, dialogs, cfg.TokenTTL)
+	h := httpapi.New(st, feeds, dialogs, hub, cfg.TokenTTL)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /login", h.Login)
@@ -116,6 +125,9 @@ func main() {
 	mux.HandleFunc("GET /post/get", h.GetPost)
 	mux.HandleFunc("GET /post/get/{id}", h.GetPost)
 	mux.HandleFunc("GET /post/feed", h.Feed)
+
+	// Онлайн-обновление ленты (ДЗ-6): WebSocket-канал /post/feed/posted.
+	mux.HandleFunc("GET /post/feed/posted", h.FeedWS)
 
 	// Диалоги (ДЗ-5): шардированное хранилище сообщений.
 	mux.HandleFunc("POST /dialog/{user_id}/send", h.DialogSend)

@@ -13,6 +13,7 @@ import (
 
 	"social-network/internal/dialog"
 	"social-network/internal/feed"
+	"social-network/internal/realtime"
 	"social-network/internal/store"
 )
 
@@ -22,11 +23,12 @@ type Handler struct {
 	store   *store.Store
 	feed    *feed.Service
 	dialogs *dialog.Service
+	hub     *realtime.Hub
 	ttl     time.Duration
 }
 
-func New(s *store.Store, f *feed.Service, d *dialog.Service, ttl time.Duration) *Handler {
-	return &Handler{store: s, feed: f, dialogs: d, ttl: ttl}
+func New(s *store.Store, f *feed.Service, d *dialog.Service, hub *realtime.Hub, ttl time.Duration) *Handler {
+	return &Handler{store: s, feed: f, dialogs: d, hub: hub, ttl: ttl}
 }
 
 type registerRequest struct {

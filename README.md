@@ -32,6 +32,7 @@
 | POST  | /dialog/{user_id}/send    | Bearer-токен |
 | GET   | /dialog/{user_id}/list    | Bearer-токен |
 | GET   | /post/feed                | Bearer token |
+| GET   | /post/feed/posted (WS)    | bearer / токен в query |
 
 Методы дружбы и постов принимают обе формы из ДЗ и из спецификации курса:
 `/friend/add` с телом `{"user_id": N}` и `PUT /friend/set/{user_id}`,
@@ -204,13 +205,15 @@ docker compose --profile admin run --rm feedrebuild -all -batch 500
 размер, TTL) и `GET /admin/feed/stats` (попадания/промахи, перестройки,
 fan-out, длина и pending очереди).
 
-### Очередь (опционально по заданию)
+### Очередь
 
-По умолчанию `FEED_FANOUT_MODE=sync`: лента друга обновляется в том же запросе,
-поэтому «создал пост → сразу прочитал ленту» детерминировано. С
-`FEED_FANOUT_MODE=queue` создание поста кладёт job в Redis Stream
-`sn:feed:jobs`, а `FEED_WORKERS` воркеров consumer group `feed-workers`
-разбирают его:
+С ДЗ-6 по умолчанию `FEED_FANOUT_MODE=queue`: создание поста кладёт job в
+Redis Stream `sn:feed:jobs`, а `FEED_WORKERS` воркеров consumer group
+`feed-workers` материализуют ленты отложенно и публикуют WebSocket-событие.
+Режим `FEED_FANOUT_MODE=sync` (лента обновляется в том же запросе, поэтому
+«создал пост → сразу прочитал ленту» детерминировано) сохранён для
+демонстрации ДЗ-4.
+Воркеры:
 
 - чтение `XREADGROUP`, до 64 сообщений за раз, блокировка 2 с;
 - обработка до 3 попыток, затем `XACK` (зависший job не блокирует поток —
@@ -403,9 +406,75 @@ docker compose down     # остановить
 docker compose down -v  # остановить и удалить данные БД
 ```
 
+## Онлайн-обновление ленты (ДЗ-6)
+
+### WebSocket-канал
+
+`GET /post/feed/posted` — единственный канал из `asyncapi.json`. Подписка
+отдаёт события о новых постах друзей:
+
+```json
+{"postId": 123, "postText": "привет", "author_user_id": 7}
+```
+
+Авторизация — bearer-токен из `/login`, двумя способами:
+
+```bash
+# нативные клиенты: заголовок
+websocat -H "Authorization: Bearer $TOKEN" ws://localhost:8080/post/feed/posted
+
+# браузер (WebSocket API не умеет заголовки): токен в query
+# new WebSocket("ws://localhost:8080/post/feed/posted?token=" + token)
+```
+
+### Доставка только адресатам
+
+Событие публикуется в Redis Pub/Sub канал **`sn:ws:{userID}`** — имя канала
+и есть routing key: сообщение получает ровно тот пользователь, чей id в нём
+указан. Каждый инстанс приложения подписан на `sn:ws:*` и пересылает
+сообщение только своим локальным соединениям этого пользователя. Поэтому:
+
+- друзья автора получают событие, посторонние — нет;
+- автор себе событие не получает (канал — про посты друзей);
+- несколько инстансов приложения работают: пост, разосланный на A, доходит
+  до подписчика, подключённого к B.
+
+События публикует worker очереди после материализации ленты, поэтому
+WebSocket-уведомление и обновление кэша ленты идут одним шагом.
+
+### Отложенная материализация
+
+`FEED_FANOUT_MODE=queue` теперь режим по умолчанию: `POST /post/create`
+кладёт job в Redis Stream `sn:feed:jobs` и сразу отвечает; worker делает
+`ZADD` в ленты друзей и публикует WebSocket-событие. `sync` остался для
+демонстрации ДЗ-4 и включается переменной окружения.
+
+### Проверка
+
+```bash
+# функционально: доставка другу, тишина постороннему, оба способа авторизации
+k6 run load/k6/feed-ws-check.js
+
+# задержка доставки: от ответа /post/create до сообщения в WebSocket
+k6 run -e POSTS=100 load/k6/feed-ws-bench.js
+```
+
+`/admin/feed/stats` показывает счётчики хаба (`realtime`: активные
+соединения, доставленные/отброшенные события).
+
+### «Эффект леди Гаги» (опционально, не реализовано)
+
+Сейчас fan-out идёт всем друзьям автора. Для селебрити (тысячи друзей)
+это дорого: запись в тысячи ZSET и столько же публикаций. Классическое
+решение — гибрид: посты селебрити не раскладываются в ленты, а
+подмешиваются на чтении; push остаётся только для обычных пользователей.
+Порог и pull-слияние в этой версии не сделаны.
+
+
 ## Репликация (ДЗ-3)
 
 `docker compose up` поднимает primary и две физические streaming-реплики:
+
 
 | Сервис       | Порт на хосте | Роль                     |
 |--------------|---------------|--------------------------|
@@ -526,7 +595,7 @@ go run ./cmd/seedfeed -users 1000 -friends 20 -posts 100000 -truncate
 | FRIENDS_CACHE_TTL | 10m |
 | POST_CACHE_TTL | 1h |
 | FEED_INCLUDE_OWN | true (посты автора попадают в его же ленту) |
-| FEED_FANOUT_MODE | sync (queue — fan-out через Redis Streams) |
+| FEED_FANOUT_MODE | queue (fan-out через Redis Streams; sync — как в ДЗ-4) |
 | FEED_WORKERS | 2 |
 | DIALOG_SHARD_URLS | пусто; в compose — DSN трёх шардов |
 | DIALOG_CONTROL_URL | = `DATABASE_URL` (таблица `dialog_shard_map`) |
@@ -554,6 +623,7 @@ internal/store/              — SQL, пулы master/реплик, миграц
 internal/store/migrations/   — SQL-миграции (применяются при старте)
 internal/cache/              — Redis-клиент
 internal/feed/               — кэш ленты, fan-out, очередь и перестройка
+internal/realtime/           — WebSocket-хаб и доставка событий через Redis Pub/Sub
 internal/dialog/             — шардированное хранилище диалогов, карта и решардинг
 internal/httpapi/            — обработчики, health/test API, admin-кэш
 deploy/postgres/             — init-скрипт primary и entrypoint реплики

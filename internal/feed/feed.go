@@ -26,6 +26,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"social-network/internal/realtime"
 	"social-network/internal/store"
 )
 
@@ -83,23 +84,34 @@ type Stats struct {
 	FeedRemovals    uint64 `json:"feed_removals"`
 	JobsProcessed   uint64 `json:"jobs_processed"`
 	JobsFailed      uint64 `json:"jobs_failed"`
+	FeedNotified    uint64 `json:"feed_notified"`
+}
+
+// Notifier delivers a post event to the friends of its author in real time
+// (WebSocket). The queue worker calls it after the post is materialised.
+type Notifier interface {
+	PublishPost(ctx context.Context, userIDs []int64, ev realtime.PostEvent) error
 }
 
 type Service struct {
-	store *store.Store
-	rdb   *redis.Client
-	queue *Queue
-	cfg   Config
-	log   *log.Logger
+	store    *store.Store
+	rdb      *redis.Client
+	queue    *Queue
+	notifier Notifier
+	cfg      Config
+	log      *log.Logger
 
 	// counters are updated from HTTP handlers and workers simultaneously.
-	hits, misses, rebuilds, fallbacks, cacheWrites, fanouts, removals, jobsOK, jobsFailed atomic.Uint64
+	hits, misses, rebuilds, fallbacks, cacheWrites, fanouts, removals, jobsOK, jobsFailed, notified atomic.Uint64
 }
 
 func NewService(st *store.Store, rdb *redis.Client, q *Queue, cfg Config) *Service {
 	cfg.withDefaults()
 	return &Service{store: st, rdb: rdb, queue: q, cfg: cfg, log: log.Default()}
 }
+
+// SetNotifier enables real-time fan-out to WebSocket subscribers.
+func (s *Service) SetNotifier(n Notifier) { s.notifier = n }
 
 func (s *Service) Mode() Mode             { return s.cfg.Mode }
 func (s *Service) Size() int              { return s.cfg.Size }
@@ -470,13 +482,13 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, text string) (
 	s.cachePosts(ctx, []store.Post{p})
 
 	if s.cfg.Mode == ModeQueue && s.queue != nil {
-		job := Job{Type: JobPostFanout, PostID: p.ID, AuthorUserID: p.AuthorUserID}
+		job := Job{Type: JobPostFanout, PostID: p.ID, AuthorUserID: p.AuthorUserID, Text: p.Text}
 		if err := s.queue.Enqueue(ctx, job); err != nil {
 			s.log.Printf("feed: enqueue fanout for post %d: %v", p.ID, err)
-			s.fanout(ctx, p.AuthorUserID, p.ID)
+			s.fanout(ctx, p.AuthorUserID, p.ID, p.Text)
 		}
 	} else {
-		s.fanout(ctx, p.AuthorUserID, p.ID)
+		s.fanout(ctx, p.AuthorUserID, p.ID, p.Text)
 	}
 	return p, nil
 }
@@ -554,16 +566,17 @@ func (s *Service) invalidateFriendship(ctx context.Context, a, b int64) {
 	}
 }
 
-// fanout pushes one post id into the feeds of the author's friends.
-func (s *Service) fanout(ctx context.Context, authorID, postID int64) {
-	if err := s.fanoutPost(ctx, authorID, postID); err != nil {
+// fanout pushes one post id into the feeds of the author's friends and, when a
+// notifier is configured, delivers the event to the friends over WebSocket.
+func (s *Service) fanout(ctx context.Context, authorID, postID int64, text string) {
+	if err := s.fanoutPost(ctx, authorID, postID, text); err != nil {
 		s.log.Printf("feed: fanout post %d of user %d: %v", postID, authorID, err)
 		return
 	}
 	s.fanouts.Add(1)
 }
 
-func (s *Service) fanoutPost(ctx context.Context, authorID, postID int64) error {
+func (s *Service) fanoutPost(ctx context.Context, authorID, postID int64, text string) error {
 	targets, err := s.audience(ctx, authorID)
 	if err != nil {
 		return err
@@ -580,8 +593,36 @@ func (s *Service) fanoutPost(ctx context.Context, authorID, postID int64) error 
 			[]string{k.feed(uid), k.rebuilding(uid), k.dirty(uid), k.ready(uid)},
 			i64(postID), i64(postID), s.cfg.Size, ttl)
 	}
-	_, err = pipe.Exec(ctx)
-	return err
+	if _, err := pipe.Exec(ctx); err != nil {
+		return err
+	}
+
+	s.notifyFriends(ctx, authorID, postID, text, targets)
+	return nil
+}
+
+// notifyFriends publishes the post event to the friends of the author. The
+// author is skipped: the channel carries posts of friends, and the author
+// already knows about the post they just wrote.
+func (s *Service) notifyFriends(ctx context.Context, authorID, postID int64, text string, targets []int64) {
+	if s.notifier == nil || text == "" {
+		return
+	}
+	friends := make([]int64, 0, len(targets))
+	for _, uid := range targets {
+		if uid != authorID {
+			friends = append(friends, uid)
+		}
+	}
+	if len(friends) == 0 {
+		return
+	}
+	ev := realtime.PostEvent{PostID: postID, PostText: text, AuthorUserID: authorID}
+	if err := s.notifier.PublishPost(ctx, friends, ev); err != nil {
+		s.log.Printf("feed: notify friends of post %d: %v", postID, err)
+		return
+	}
+	s.notified.Add(1)
 }
 
 // removeFromFeeds drops a deleted post from the author's and friends' feeds.
@@ -711,7 +752,7 @@ func (s *Service) handleJob(ctx context.Context, job Job) error {
 	var err error
 	switch job.Type {
 	case JobPostFanout:
-		err = s.fanoutPost(ctx, job.AuthorUserID, job.PostID)
+		err = s.fanoutPost(ctx, job.AuthorUserID, job.PostID, job.Text)
 	case JobPostRemove:
 		err = s.removeFromFeeds(ctx, job.AuthorUserID, job.PostID)
 	case JobFeedRefresh:
@@ -795,6 +836,7 @@ func (s *Service) Stats(ctx context.Context) Stats {
 		FeedRemovals:    s.removals.Load(),
 		JobsProcessed:   s.jobsOK.Load(),
 		JobsFailed:      s.jobsFailed.Load(),
+		FeedNotified:    s.notified.Load(),
 	}
 	return out
 }

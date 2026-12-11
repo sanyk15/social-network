@@ -75,7 +75,15 @@ func (h *Handler) FeedStats(w http.ResponseWriter, r *http.Request) {
 			IncludeOwn: h.feed.IncludeOwn(),
 			Mode:       string(h.feed.Mode()),
 		},
+		"realtime": h.realtimeStats(),
 	})
+}
+
+func (h *Handler) realtimeStats() any {
+	if h.hub == nil {
+		return nil
+	}
+	return h.hub.Stats()
 }
 
 // FeedStatus reports whether one user's feed is materialised in Redis.

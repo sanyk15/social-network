@@ -29,6 +29,9 @@ type Job struct {
 	PostID       int64   `json:"post_id,omitempty"`
 	AuthorUserID int64   `json:"author_user_id,omitempty"`
 	UserID       int64   `json:"user_id,omitempty"`
+	// Text carries the post body so the worker can publish the WebSocket
+	// event without re-reading the post from Redis or PostgreSQL.
+	Text string `json:"text,omitempty"`
 }
 
 const (

@@ -52,7 +52,7 @@ func Load() Config {
 		FriendsCacheTTL: getenvDuration("FRIENDS_CACHE_TTL", 10*time.Minute),
 		PostCacheTTL:    getenvDuration("POST_CACHE_TTL", time.Hour),
 		FeedIncludeOwn:  getenvBool("FEED_INCLUDE_OWN", true),
-		FeedFanoutMode:  getenv("FEED_FANOUT_MODE", "sync"),
+		FeedFanoutMode:  getenv("FEED_FANOUT_MODE", "queue"),
 		FeedWorkers:     getenvInt("FEED_WORKERS", 2),
 
 		DialogShardURLs:     splitURLs(getenv("DIALOG_SHARD_URLS", "")),

@@ -166,7 +166,7 @@ services:
       FEED_CACHE_TTL: "${FEED_CACHE_TTL:-10m}"
       POST_CACHE_TTL: "${POST_CACHE_TTL:-1h}"
       FEED_INCLUDE_OWN: "${FEED_INCLUDE_OWN:-true}"
-      FEED_FANOUT_MODE: "${FEED_FANOUT_MODE:-sync}"
+      FEED_FANOUT_MODE: "${FEED_FANOUT_MODE:-queue}"
       FEED_WORKERS: "${FEED_WORKERS:-2}"
       DIALOG_SHARD_URLS: "${DIALOG_SHARD_URLS:-postgres://social:social@pg-dialog-1:5432/social?sslmode=disable,postgres://social:social@pg-dialog-2:5432/social?sslmode=disable,postgres://social:social@pg-dialog-3:5432/social?sslmode=disable}"
       DIALOG_CONTROL_URL: "${DIALOG_CONTROL_URL:-postgres://social:social@pg-master:5432/social?sslmode=disable}"
